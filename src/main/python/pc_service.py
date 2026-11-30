@@ -3,6 +3,7 @@ import serial
 
 MEM_SIZE = 0x10000
 RESULT_ADDR = 0x8000
+DUMP_ADDR = 0x8100
 
 port, binfile = sys.argv[1], sys.argv[2]
 
@@ -16,7 +17,8 @@ with serial.Serial(port, 115200, timeout=2) as ser:
     ser.reset_input_buffer()
     ser.write(b"\x01")  # start signal
     last_read = None
-    
+    dumped = False
+
     while True:
         hdr = b""
         while len(hdr) < 5:
@@ -43,5 +45,12 @@ with serial.Serial(port, 115200, timeout=2) as ser:
                 if mask >> i & 1:
                     mem[addr + i] = data[i]
             ser.write(b"\x00")
+            if addr == DUMP_ADDR + 4 * 31:  # x31 written: ecall dump complete
+                dumped = True
+                break
 
 print("result:", int.from_bytes(mem[RESULT_ADDR:RESULT_ADDR + 4], "little"))
+if dumped:
+    for i in range(1, 32):
+        v = int.from_bytes(mem[DUMP_ADDR + 4 * i:DUMP_ADDR + 4 * i + 4], "little")
+        print(f"x{i:<2} = {v:#010x} ({v})")

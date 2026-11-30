@@ -17,7 +17,7 @@ class riscv() extends Module {
   //  FSM INIT
   //
   //////////////////////////////////
-  val writeBack :: instructionFetch :: instructionDecode :: execute :: memoryAccess :: Nil = Enum(5)
+  val writeBack :: instructionFetch :: instructionDecode :: execute :: memoryAccess :: dump :: halt :: Nil = Enum(7)
   val stateReg = RegInit(instructionFetch)
 
   //////////////////////////////////
@@ -56,6 +56,7 @@ class riscv() extends Module {
 
   // Instruction validity indicator
   val realOp         = RegInit(false.B)    // latched "valid opcode" flag for the LED
+  val dumpIdx        = RegInit(1.U(5.W))   // next register to send on ecall
 
   // General-purpose registers (x0-x31)
   val registers      = RegInit(VecInit(Seq.fill(31)(0.U(32.W))))
@@ -66,7 +67,7 @@ class riscv() extends Module {
   //
   //////////////////////////////////
   // Debug LEDs (bit 0 = LED1):
-  //   [2:0]  FSM state: 0 writeBack, 1 fetch, 2 decode, 3 execute, 4 memoryAccess
+  //   [2:0]  FSM state: 0 writeBack, 1 fetch, 2 decode, 3 execute, 4 memoryAccess, 5 dump, 6 halt
   //   [3]    bridge started (PC script sent the start byte)
   //   [4]    memory request accepted, waiting for response
   //   [13:5] PC[10:2] (word address of the current instruction)
@@ -110,6 +111,7 @@ class riscv() extends Module {
   val isOpImm  = opcode === "b0010011".U
   val isOp     = opcode === "b0110011".U
   val isSystem = opcode === "b1110011".U
+  val isEcall  = opcode === "h00000073".U
 
   // ---------- Verification/Writes ----------
   val isReal   = isLui || isAuipc || isJal || isJalr || isBranch || isLoad  || isStore || isOpImm || isOp || isSystem
@@ -230,7 +232,7 @@ class riscv() extends Module {
         (isBranch && taken)  -> (programCounter + immB)
       ))
 
-      stateReg := memoryAccess
+      stateReg := Mux(isEcall, dump, memoryAccess)
     }
 
     is (memoryAccess) {
@@ -255,6 +257,28 @@ class riscv() extends Module {
         stateReg := writeBack // no memory access needed
       }
     }
+
+    is (dump) {
+      // Write x1..x31 to PC memory at 0x8100 + 4*n
+      when(!reqSent) {
+        bridge.io.req.valid      := true.B
+        bridge.io.req.bits.write := true.B
+        bridge.io.req.bits.addr  := "h8100".U + (dumpIdx ## 0.U(2.W))
+        bridge.io.req.bits.mask  := "b1111".U
+        bridge.io.req.bits.data  := registers(dumpIdx)
+        when(bridge.io.req.fire) { reqSent := true.B }
+      }
+      when(bridge.io.resp.valid) {
+        reqSent := false.B
+        when(dumpIdx === 31.U) {
+          stateReg := halt
+        }.otherwise {
+          dumpIdx := dumpIdx + 1.U
+        }
+      }
+    }
+
+    is (halt) { } // stay here forever
   }
 }
 
