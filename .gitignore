@@ -18,6 +18,7 @@ null/
 
 dfx_runtime.txt
 clockInfo.txt
+tight_setup_hold_pins.txt
 .Xil/
 
 *.bit

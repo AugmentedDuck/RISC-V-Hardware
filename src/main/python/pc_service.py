@@ -14,12 +14,19 @@ print("STARTING...")
 with serial.Serial(port, 115200) as ser:
     ser.reset_input_buffer()
     ser.write(b"\x01")  # start signal
+    print("START SIGNAL SENT...")
     last_read = None
+    
     while True:
+        print("LOOPING...")
         cmd = ser.read(1)[0]
         addr = int.from_bytes(ser.read(4), "little") & ~3
+        
         if addr + 4 > MEM_SIZE:
             sys.exit(f"bad address {addr:#x}")
+        else:
+            print(f"Address {addr:#x}")
+        
         if cmd == 0:  # read word
             if addr == last_read:  # same address twice in a row: j .
                 break

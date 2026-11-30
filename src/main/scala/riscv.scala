@@ -9,6 +9,7 @@ class riscv() extends Module {
 
     val tx = Output(Bool())
     val realOperation = Output(Bool())
+    val debug = Output(UInt(15.W))
   })
 
   val writeBack :: instructionFetch :: instructionDecode :: execute :: memoryAccess :: Nil = Enum(5)
@@ -16,8 +17,13 @@ class riscv() extends Module {
 
   val bridge = Module(new MemBridge(868)) // 100 MHz / 115200 baud
   val operation = RegInit(0.U(32.W))
-  val programCounter = RegInit(0.U(10.W))
-  val fetchSent = RegInit(false.B)
+  
+  val programCounter = RegInit(0.U(32.W))
+  val reqSent  = RegInit(false.B)    // memory request already accepted by the bridge
+  val aluOut   = RegInit(0.U(32.W))  // execute result: ALU value, memory address or link address
+  val nextPc   = RegInit(0.U(32.W))  // PC of the next instruction, decided in execute
+  val loadData = RegInit(0.U(32.W))  // extended value returned by a load
+  val realOp   = RegInit(false.B)    // latched "valid opcode" flag for the LED
 
   val registers = RegInit(VecInit(Seq.fill(32)(0.U(32.W))))
 
@@ -26,78 +32,153 @@ class riscv() extends Module {
   bridge.io.req.valid := false.B
   bridge.io.req.bits := 0.U.asTypeOf(new MemReq)
 
-  io.realOperation := false.B
+  io.realOperation := realOp
+
+  // Debug LEDs (bit 0 = LED1):
+  //   [2:0]  FSM state: 0 writeBack, 1 fetch, 2 decode, 3 execute, 4 memoryAccess
+  //   [3]    bridge started (PC script sent the start byte)
+  //   [4]    memory request accepted, waiting for response
+  //   [14:5] PC[11:2] (word address of the current instruction)
+  io.debug := Cat(programCounter(11, 2), reqSent, bridge.io.started, stateReg)
+
+  // ---------- Instruction fields ----------
+  val opcode = operation(6,0)
+  val rd     = operation(11,7) 
+  val funct3 = operation(14,12)
+  val rs1    = operation(19,15)
+  val rs2    = operation(24,20)
+  val funct7 = operation(31,25)
+
+  // ---------- Instruction type ----------
+  val isLui    = opcode === "b0110111".U
+  val isAuipc  = opcode === "b0010111".U
+  val isJal    = opcode === "b1101111".U
+  val isJalr   = opcode === "b1100111".U
+  val isBranch = opcode === "b1100011".U
+  val isLoad   = opcode === "b0000011".U
+  val isStore  = opcode === "b0100011".U
+  val isOpImm  = opcode === "b0010011".U
+  val isOp     = opcode === "b0110011".U
+  val isSystem = opcode === "b1110011".U // ecall/ebreak/csr: treated as nop
+  val isReal   = isLui || isAuipc || isJal || isJalr || isBranch || isLoad  || isStore || isOpImm || isOp || isSystem
+  val writesRd = isLui || isAuipc || isJal || isJalr || isLoad   || isOpImm || isOp
+
+  // ---------- Immediates (sign-extended to 32 bits) ----------
+  val immI = Cat(Fill(20, operation(31)), operation(31, 20))
+  val immS = Cat(Fill(20, operation(31)), operation(31, 25), operation(11, 7))
+  val immB = Cat(Fill(19, operation(31)), operation(31), operation(7), operation(30, 25), operation(11, 8), 0.U(1.W))
+  val immU = Cat(operation(31, 12), 0.U(12.W))
+  val immJ = Cat(Fill(11, operation(31)), operation(31), operation(19, 12), operation(20), operation(30, 21), 0.U(1.W))
+
+  // ---------- Register read (x0 is always 0) ----------
+  val rs1Val = Mux(rs1 === 0.U, 0.U(32.W), registers(rs1))
+  val rs2Val = Mux(rs2 === 0.U, 0.U(32.W), registers(rs2))
+
+  // ---------- ALU ----------
+  val aluB   = Mux(isOp, rs2Val, immI)   // second operand: register or immediate
+  val shamt  = aluB(4, 0)
+  val arith  = operation(30)             // selects SUB / SRA
+  val aluRes = WireDefault(0.U(32.W))
+  switch(funct3) {
+    is(0.U) { aluRes := Mux(isOp && arith, rs1Val - aluB, rs1Val + aluB) }  // add/sub
+    is(1.U) { aluRes := (rs1Val << shamt)(31, 0) }                          // sll
+    is(2.U) { aluRes := (rs1Val.asSInt < aluB.asSInt).asUInt }              // slt
+    is(3.U) { aluRes := (rs1Val < aluB).asUInt }                            // sltu
+    is(4.U) { aluRes := rs1Val ^ aluB }                                     // xor
+    is(5.U) { aluRes := Mux(arith, (rs1Val.asSInt >> shamt).asUInt, rs1Val >> shamt) } // srl/sra
+    is(6.U) { aluRes := rs1Val | aluB }                                     // or
+    is(7.U) { aluRes := rs1Val & aluB }                                     // and
+  }
+
+  // ---------- Branch condition ----------
+  val eq  = rs1Val === rs2Val
+  val lt  = rs1Val.asSInt < rs2Val.asSInt
+  val ltu = rs1Val < rs2Val
+  val taken = MuxLookup(funct3, false.B)(Seq(
+    0.U -> eq,   1.U -> !eq,    // beq, bne
+    4.U -> lt,   5.U -> !lt,    // blt, bge
+    6.U -> ltu,  7.U -> !ltu    // bltu, bgeu
+  ))
+
+  // ---------- Load/store byte lanes (aligned accesses only) ----------
+  val byteOff  = aluOut(1, 0)
+  val baseMask = MuxLookup(funct3(1, 0), "b1111".U(4.W))(Seq(
+    0.U -> "b0001".U,  // byte
+    1.U -> "b0011".U   // half
+  ))
+  val storeMask = (baseMask << byteOff)(3, 0)
+  val storeData = (rs2Val << (byteOff ## 0.U(3.W)))(31, 0) // move data to its byte lane
+
+  val shifted = bridge.io.resp.bits >> (byteOff ## 0.U(3.W)) // move the loaded lane down
+  val loadVal = MuxLookup(funct3, shifted)(Seq(
+    0.U -> Cat(Fill(24, shifted(7)),  shifted(7, 0)),   // lb
+    1.U -> Cat(Fill(16, shifted(15)), shifted(15, 0)),  // lh
+    4.U -> shifted(7, 0),                               // lbu
+    5.U -> shifted(15, 0)                               // lhu
+  ))
 
   switch(stateReg) {
     is (writeBack) {
+      // Commit the result to rd (never x0) and move to the next instruction
+      when(writesRd && rd =/= 0.U) {
+        registers(rd) := Mux(isLoad, loadData, aluOut)
+      }
+      programCounter := nextPc
       stateReg := instructionFetch
     }
     is (instructionFetch) {
-      when(!fetchSent) {
+      when(!reqSent) {
         bridge.io.req.valid := true.B
         bridge.io.req.bits.addr := programCounter
-        when(bridge.io.req.fire) { fetchSent := true.B }
+        when(bridge.io.req.fire) { reqSent := true.B }
       }
       when(bridge.io.resp.valid) {
         operation := bridge.io.resp.bits
-        fetchSent := false.B
+        reqSent := false.B
         stateReg := instructionDecode
       }
     }
     is (instructionDecode) {
-      val rs1_loc = operation(19,15)
-      val rs2_loc = operation(24,20)
-      val rd_loc  = operation(11,7) 
-      val funct3  = operation(31,25)
-      val funct7  = operation(14,12)
-
-      val opcode = operation(6,0)
-
-      when(opcode === "b110011".U) {
-        // R
-        io.realOperation := true.B
-      }.elsewhen (opcode === "b0010011".U) {
-        // I1
-        io.realOperation := true.B
-      }.elsewhen (opcode === "b0000011".U) {
-        // I2
-        io.realOperation := true.B
-      }.elsewhen (opcode === "b1100111".U) {
-        // I3
-        io.realOperation := true.B
-      }.elsewhen (opcode === "b1110011".U) {
-        // I4
-        io.realOperation := true.B
-      }.elsewhen (opcode === "b0100011".U) {
-        // S
-        io.realOperation := true.B
-      }.elsewhen (opcode === "b1100011".U) {
-        // B
-        io.realOperation := true.B
-      }.elsewhen (opcode === "b1101111".U) {
-        // J
-        io.realOperation := true.B
-      }.elsewhen (opcode === "b0110111".U) {
-        // U1
-        io.realOperation := true.B
-      }.elsewhen (opcode === "b0010111".U) {
-        // U2
-        io.realOperation := true.B
-      }.otherwise {
-        io.realOperation := false.B
-      }
+      realOp := isReal // fields and immediates are decoded combinationally above
       stateReg := execute
     } 
     is (execute) {
+      // Result: ALU value, effective address, or link address
+      aluOut := MuxCase(aluRes, Seq(
+        isLui              -> immU,
+        isAuipc            -> (programCounter + immU),
+        (isJal || isJalr)  -> (programCounter + 4.U),
+        isLoad             -> (rs1Val + immI),
+        isStore            -> (rs1Val + immS)
+      ))
+      // Next PC: jump, taken branch, or sequential
+      nextPc := MuxCase(programCounter + 4.U, Seq(
+        isJal                -> (programCounter + immJ),
+        isJalr               -> ((rs1Val + immI) & ~1.U(32.W)),
+        (isBranch && taken)  -> (programCounter + immB)
+      ))
       stateReg := memoryAccess
     }
     is (memoryAccess) {
-      stateReg := writeBack
+      when(isLoad || isStore) {
+        when(!reqSent) {
+          bridge.io.req.valid      := true.B
+          bridge.io.req.bits.write := isStore
+          bridge.io.req.bits.addr  := aluOut
+          bridge.io.req.bits.mask  := Mux(isStore, storeMask, 0.U)
+          bridge.io.req.bits.data  := storeData
+          when(bridge.io.req.fire) { reqSent := true.B }
+        }
+        when(bridge.io.resp.valid) { // read data, or write acknowledge
+          loadData := loadVal
+          reqSent  := false.B
+          stateReg := writeBack
+        }
+      }.otherwise {
+        stateReg := writeBack // no memory access needed
+      }
     }
   }
-
-  val imm = 0.U(25.W)
-
 }
 
 // generate Verilog
