@@ -1,11 +1,18 @@
 import chisel3._
 import chisel3.util._
 
+//////////////////////////////////
+//
+//  TX
+//
+//////////////////////////////////
 class UartTx(div: Int) extends Module {
   val io = IO(new Bundle {
     val tx = Output(Bool())
+
     val in = Flipped(Decoupled(UInt(8.W)))
   })
+
   val shift  = RegInit("h3ff".U(10.W))
   val bits   = RegInit(0.U(4.W))
   val clkCnt = RegInit(0.U(log2Ceil(div).W))
@@ -28,11 +35,17 @@ class UartTx(div: Int) extends Module {
   }
 }
 
+//////////////////////////////////
+//
+//  RX
+//
+//////////////////////////////////
 class UartRx(div: Int) extends Module {
   val io = IO(new Bundle {
     val rx  = Input(Bool())
     val out = Decoupled(UInt(8.W))
   })
+
   val rxSync = RegNext(RegNext(io.rx, true.B), true.B)
   val busy   = RegInit(false.B)
   val bits   = RegInit(0.U(4.W))
@@ -42,6 +55,7 @@ class UartRx(div: Int) extends Module {
 
   io.out.valid := valid
   io.out.bits  := shift
+
   when(io.out.fire) { valid := false.B }
 
   when(!busy) {
@@ -55,6 +69,7 @@ class UartRx(div: Int) extends Module {
       clkCnt := clkCnt - 1.U
     }.otherwise {
       clkCnt := (div - 1).U
+      
       when(bits =/= 0.U) {
         shift := Cat(rxSync, shift(7, 1))
         bits  := bits - 1.U
