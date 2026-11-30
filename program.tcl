@@ -7,7 +7,7 @@ get_hw_devices
 
 current_hw_device [lindex [get_hw_devices] 0]
 
-set_property PROGRAM.FILE {Top.bit} [current_hw_device]
+set_property PROGRAM.FILE {riscv.bit} [current_hw_device]
 
 program_hw_devices [current_hw_device]
 

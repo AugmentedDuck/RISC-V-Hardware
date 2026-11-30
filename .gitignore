@@ -17,4 +17,8 @@ hs_err_pid*
 null/
 
 dfx_runtime.txt
+clockInfo.txt
 .Xil/
+
+*.bit
+*.f

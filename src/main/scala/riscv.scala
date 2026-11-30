@@ -102,8 +102,9 @@ class riscv() extends Module {
 
 // generate Verilog
 object Main extends App {
-  ChiselStage.emitSystemVerilog(
+  ChiselStage.emitSystemVerilogFile(
     new riscv(),
+    args = Array("--target-dir", "."),
     firtoolOpts = Array("--disable-layers=Verification")
   )
 }
