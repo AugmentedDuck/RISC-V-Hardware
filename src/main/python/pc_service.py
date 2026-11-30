@@ -5,27 +5,30 @@ MEM_SIZE = 0x10000
 RESULT_ADDR = 0x8000
 
 port, binfile = sys.argv[1], sys.argv[2]
+
 mem = bytearray(MEM_SIZE)
 prog = open(binfile, "rb").read()
 mem[:len(prog)] = prog
 
-print("STARTING...")
+print("RUNNING...")
 
-with serial.Serial(port, 115200) as ser:
+with serial.Serial(port, 115200, timeout=2) as ser:
     ser.reset_input_buffer()
     ser.write(b"\x01")  # start signal
-    print("START SIGNAL SENT...")
     last_read = None
     
     while True:
-        print("LOOPING...")
-        cmd = ser.read(1)[0]
-        addr = int.from_bytes(ser.read(4), "little") & ~3
+        hdr = b""
+        while len(hdr) < 5:
+            b = ser.read(1)
+            if not b:
+                sys.exit(f"timeout after {len(hdr)} bytes: {hdr.hex()}")
+            hdr += b
+        cmd = hdr[0]
+        addr = int.from_bytes(hdr[1:], "little") & ~3
         
         if addr + 4 > MEM_SIZE:
             sys.exit(f"bad address {addr:#x}")
-        else:
-            print(f"Address {addr:#x}")
         
         if cmd == 0:  # read word
             if addr == last_read:  # same address twice in a row: j .
