@@ -51,7 +51,8 @@ class riscv() extends Module {
   
   // Execution results
   val aluOut         = RegInit(0.U(32.W))  // execute result: ALU value, memory address or link address
-  val nextPc         = RegInit(0.U(32.W))  // PC of the next instruction, decided in execute
+  val jumpTarget     = RegInit(0.U(32.W))  // jal/jalr/branch target, computed in execute
+  val takeJump       = RegInit(false.B)    // jump or taken branch, decided in execute
   val loadData       = RegInit(0.U(32.W))  // extended value returned by a load
 
   // Instruction validity indicator
@@ -190,7 +191,7 @@ class riscv() extends Module {
         registers(rd - 1.U) := Mux(isLoad, loadData, aluOut)
       }
 
-      programCounter := nextPc
+      programCounter := Mux(takeJump, jumpTarget, programCounter + 4.U)
       stateReg := instructionFetch
     }
 
@@ -225,13 +226,12 @@ class riscv() extends Module {
         isStore            -> (rs1Val + immS)
       ))
 
-      // Next PC: jump, taken branch, or sequential
-      nextPc := MuxCase(programCounter + 4.U, Seq(
-        isJal                -> (programCounter + immJ),
-        isJalr               -> ((rs1Val + immI) & ~1.U(32.W)),
-        (isBranch && taken)  -> (programCounter + immB)
+      // Jump target (independent of the branch condition) and whether to take it
+      jumpTarget := MuxCase(programCounter + immB, Seq(
+        isJal  -> (programCounter + immJ),
+        isJalr -> ((rs1Val + immI) & ~1.U(32.W))
       ))
-
+      takeJump := isJal || isJalr || (isBranch && taken)
       stateReg := Mux(isEcall, dump, memoryAccess)
     }
 
