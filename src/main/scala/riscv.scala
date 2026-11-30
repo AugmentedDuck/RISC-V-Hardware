@@ -11,6 +11,7 @@ class riscv() extends Module {
     val realOperation = Output(Bool())
     val debug = Output(UInt(15.W))
   })
+
   //////////////////////////////////
   //
   //  FSM INIT
@@ -44,28 +45,50 @@ class riscv() extends Module {
   //////////////////////////////////
   val operation      = RegInit(0.U(32.W))
   val programCounter = RegInit(0.U(32.W))
+
+  // Memory request control
   val reqSent        = RegInit(false.B)    // memory request already accepted by the bridge
+  
+  // Execution results
   val aluOut         = RegInit(0.U(32.W))  // execute result: ALU value, memory address or link address
   val nextPc         = RegInit(0.U(32.W))  // PC of the next instruction, decided in execute
   val loadData       = RegInit(0.U(32.W))  // extended value returned by a load
+
+  // Instruction validity indicator
   val realOp         = RegInit(false.B)    // latched "valid opcode" flag for the LED
-  val registers      = RegInit(VecInit(Seq.fill(32)(0.U(32.W))))
 
-  io.realOperation := realOp
+  // General-purpose registers (x0-x31)
+  val registers      = RegInit(VecInit(Seq.fill(31)(0.U(32.W))))
 
+  //////////////////////////////////
+  //
+  //  DEBUG
+  //
+  //////////////////////////////////
   // Debug LEDs (bit 0 = LED1):
   //   [2:0]  FSM state: 0 writeBack, 1 fetch, 2 decode, 3 execute, 4 memoryAccess
   //   [3]    bridge started (PC script sent the start byte)
   //   [4]    memory request accepted, waiting for response
   //   [13:5] PC[10:2] (word address of the current instruction)
-  //   [14]   is tx seen (sticky)
+  //   [14]   TX activity detected (sticky)
   val txSeen = RegInit(false.B)
+
   when(bridge.io.started && !bridge.io.tx) { txSeen := true.B }  // latches once any start bit is sent
-  io.debug := Cat(programCounter(10, 2), txSeen, reqSent, bridge.io.started, stateReg)
+
+  io.debug := Cat(
+    programCounter(10, 2), 
+    txSeen, 
+    reqSent, 
+    bridge.io.started, 
+    stateReg
+  )
+
+  io.realOperation := realOp
+
 
   //////////////////////////////////
   //
-  //  RISC-V
+  //  RISC-V DECODING
   //
   //////////////////////////////////
   // ---------- Instruction Fields ----------
@@ -76,7 +99,7 @@ class riscv() extends Module {
   val rs2    = operation(24,20)
   val funct7 = operation(31,25)
 
-  // ---------- Instruction Type ----------
+  // ---------- Instruction Types ----------
   val isLui    = opcode === "b0110111".U
   val isAuipc  = opcode === "b0010111".U
   val isJal    = opcode === "b1101111".U
@@ -92,7 +115,7 @@ class riscv() extends Module {
   val isReal   = isLui || isAuipc || isJal || isJalr || isBranch || isLoad  || isStore || isOpImm || isOp || isSystem
   val writesRd = isLui || isAuipc || isJal || isJalr || isLoad   || isOpImm || isOp
 
-  // ---------- Get Immediates (Sign-extended to 32 bits) ----------
+  // ---------- Immediate Generation (Sign-extended to 32 bits) ----------
   val immI = Cat(Fill(20, operation(31)), operation(31, 20))
   val immS = Cat(Fill(20, operation(31)), operation(31, 25), operation(11, 7))
   val immB = Cat(Fill(19, operation(31)), operation(31), operation(7), operation(30, 25), operation(11, 8), 0.U(1.W))
@@ -100,13 +123,15 @@ class riscv() extends Module {
   val immJ = Cat(Fill(11, operation(31)), operation(31), operation(19, 12), operation(20), operation(30, 21), 0.U(1.W))
 
   // ---------- Register Read (x0 is always 0) ----------
-  val rs1Val = Mux(rs1 === 0.U, 0.U(32.W), registers(rs1))
-  val rs2Val = Mux(rs2 === 0.U, 0.U(32.W), registers(rs2))
+  val rs1Val = Mux(rs1 === 0.U, 0.U(32.W), registers(rs1 - 1.U))
+  val rs2Val = Mux(rs2 === 0.U, 0.U(32.W), registers(rs2 - 1.U))
 
   // ---------- ALU ----------
   val aluB   = Mux(isOp, rs2Val, immI)   // second operand: register or immediate
+
   val shamt  = aluB(4, 0)
   val arith  = operation(30)             // selects SUB / SRA
+
   val aluRes = WireDefault(0.U(32.W))
 
   switch(funct3) {
@@ -133,6 +158,7 @@ class riscv() extends Module {
 
   // ---------- Load/Store Byte Lanes (aligned accesses only) ----------
   val byteOff  = aluOut(1, 0)
+
   val baseMask = MuxLookup(funct3(1, 0), "b1111".U(4.W))(Seq(
     0.U -> "b0001".U,  // Byte
     1.U -> "b0011".U   // Half
@@ -142,6 +168,7 @@ class riscv() extends Module {
   val storeData = (rs2Val << (byteOff ## 0.U(3.W)))(31, 0) // Move data to its byte lane
 
   val shifted = bridge.io.resp.bits >> (byteOff ## 0.U(3.W)) // Move the loaded lane down
+
   val loadVal = MuxLookup(funct3, shifted)(Seq(
     0.U -> Cat(Fill(24, shifted(7)),  shifted(7, 0)),   // lb
     1.U -> Cat(Fill(16, shifted(15)), shifted(15, 0)),  // lh
@@ -149,33 +176,43 @@ class riscv() extends Module {
     5.U -> shifted(15, 0)                               // lhu
   ))
 
+  //////////////////////////////////
+  //
+  //  FSM
+  //
+  //////////////////////////////////
   switch(stateReg) {
     is (writeBack) {
-      // Commit the result to rd (never x0) and move to the next instruction
+      // Commit the result to rd (never x0)
       when(writesRd && rd =/= 0.U) {
-        registers(rd) := Mux(isLoad, loadData, aluOut)
+        registers(rd - 1.U) := Mux(isLoad, loadData, aluOut)
       }
 
       programCounter := nextPc
       stateReg := instructionFetch
     }
+
     is (instructionFetch) {
+      // Request instruction from memory
       when(!reqSent) {
         bridge.io.req.valid := true.B
         bridge.io.req.bits.addr := programCounter
         when(bridge.io.req.fire) { reqSent := true.B }
       }
 
+      // Capture fetched instruction
       when(bridge.io.resp.valid) {
         operation := bridge.io.resp.bits
         reqSent := false.B
         stateReg := instructionDecode
       }
     }
+
     is (instructionDecode) {
       realOp := isReal // fields and immediates are decoded combinationally above
       stateReg := execute
     } 
+
     is (execute) {
       // Result: ALU value, effective address, or link address
       aluOut := MuxCase(aluRes, Seq(
@@ -195,8 +232,10 @@ class riscv() extends Module {
 
       stateReg := memoryAccess
     }
+
     is (memoryAccess) {
       when(isLoad || isStore) {
+        // Send memory request
         when(!reqSent) {
           bridge.io.req.valid      := true.B
           bridge.io.req.bits.write := isStore
@@ -205,7 +244,8 @@ class riscv() extends Module {
           bridge.io.req.bits.data  := storeData
           when(bridge.io.req.fire) { reqSent := true.B }
         }
-        
+
+        // Wait for memory response
         when(bridge.io.resp.valid) { // read data, or write acknowledge
           loadData := loadVal
           reqSent  := false.B
@@ -218,7 +258,11 @@ class riscv() extends Module {
   }
 }
 
-// generate Verilog
+//////////////////////////////////
+//
+//  GENERATE VERILOG
+//
+//////////////////////////////////
 object Main extends App {
   ChiselStage.emitSystemVerilogFile(
     new riscv(),

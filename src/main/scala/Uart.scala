@@ -3,7 +3,7 @@ import chisel3.util._
 
 //////////////////////////////////
 //
-//  TX
+//  UART TRANSMITTER
 //
 //////////////////////////////////
 class UartTx(div: Int) extends Module {
@@ -13,12 +13,18 @@ class UartTx(div: Int) extends Module {
     val in = Flipped(Decoupled(UInt(8.W)))
   })
 
+  //////////////////////////////////
+  //
+  //  REGISTERS
+  //
+  //////////////////////////////////
   val shift  = RegInit("h3ff".U(10.W))
   val bits   = RegInit(0.U(4.W))
   val clkCnt = RegInit(0.U(log2Ceil(div).W))
 
+  // HANDSAKE
   io.in.ready := bits === 0.U
-  io.tx := shift(0)
+  io.tx       := shift(0)
 
   when(io.in.fire) {
     shift  := Cat(1.U(1.W), io.in.bits, 0.U(1.W)) // stop, data, start
@@ -37,7 +43,7 @@ class UartTx(div: Int) extends Module {
 
 //////////////////////////////////
 //
-//  RX
+//  UART RECEIVER
 //
 //////////////////////////////////
 class UartRx(div: Int) extends Module {
@@ -46,13 +52,19 @@ class UartRx(div: Int) extends Module {
     val out = Decoupled(UInt(8.W))
   })
 
-  val rxSync = RegNext(RegNext(io.rx, true.B), true.B)
+  //////////////////////////////////
+  //
+  //  REGISTERS
+  //
+  //////////////////////////////////
+  val rxSync = RegNext(RegNext(io.rx, true.B), true.B) // Synchronize asynchronous RX input to the clock domain
   val busy   = RegInit(false.B)
   val bits   = RegInit(0.U(4.W))
   val clkCnt = RegInit(0.U(log2Ceil(div * 2).W))
   val shift  = RegInit(0.U(8.W))
   val valid  = RegInit(false.B)
 
+  // HANDSHAKE
   io.out.valid := valid
   io.out.bits  := shift
 
